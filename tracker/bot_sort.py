@@ -17,7 +17,7 @@ class STrack(BaseTrack):
     def __init__(self, tlwh, score, feat=None, feat_history=50):
 
         # wait activate
-        self._tlwh = np.asarray(tlwh, dtype=np.float)
+        self._tlwh = np.asarray(tlwh, dtype=np.float64)
         self.kalman_filter = None
         self.mean, self.covariance = None, None
         self.is_activated = False
@@ -27,20 +27,39 @@ class STrack(BaseTrack):
 
         self.smooth_feat = None
         self.curr_feat = None
-        if feat is not None:
-            self.update_features(feat)
+
         self.features = deque([], maxlen=feat_history)
         self.alpha = 0.9
 
+        if feat is not None:
+            self.update_features(feat)
+
     def update_features(self, feat):
-        feat /= np.linalg.norm(feat)
+        feat = np.asarray(feat, dtype=np.float32).copy()
+
+        norm = np.linalg.norm(feat)
+
+        if norm < 1e-12:
+            return
+
+        feat /= norm
+
         self.curr_feat = feat
+
         if self.smooth_feat is None:
-            self.smooth_feat = feat
+            self.smooth_feat = feat.copy()
         else:
-            self.smooth_feat = self.alpha * self.smooth_feat + (1 - self.alpha) * feat
+            self.smooth_feat = (
+                self.alpha * self.smooth_feat
+                + (1 - self.alpha) * feat
+            )
+
+        smooth_norm = np.linalg.norm(self.smooth_feat)
+
+        if smooth_norm > 1e-12:
+            self.smooth_feat /= smooth_norm
+
         self.features.append(feat)
-        self.smooth_feat /= np.linalg.norm(self.smooth_feat)
 
     def predict(self):
         mean_state = self.mean.copy()
@@ -66,21 +85,36 @@ class STrack(BaseTrack):
 
     @staticmethod
     def multi_gmc(stracks, H=np.eye(2, 3)):
-        if len(stracks) > 0:
-            multi_mean = np.asarray([st.mean.copy() for st in stracks])
-            multi_covariance = np.asarray([st.covariance for st in stracks])
+        if len(stracks) == 0:
+            return
 
-            R = H[:2, :2]
-            R8x8 = np.kron(np.eye(4, dtype=float), R)
-            t = H[:2, 2]
+        R = H[:2, :2]
+        t = H[:2, 2]
 
-            for i, (mean, cov) in enumerate(zip(multi_mean, multi_covariance)):
-                mean = R8x8.dot(mean)
-                mean[:2] += t
-                cov = R8x8.dot(cov).dot(R8x8.transpose())
+        # Transformasi posisi dan ukuran bounding box
+        J = np.zeros((4, 4), dtype=np.float64)
+        J[:2, :2] = R
+        J[2:, 2:] = np.abs(R)
 
-                stracks[i].mean = mean
-                stracks[i].covariance = cov
+        # Transformasi seluruh state: posisi dan kecepatan
+        J8x8 = np.kron(np.eye(2), J)
+
+        for track in stracks:
+            mean = track.mean.copy()
+            covariance = track.covariance.copy()
+
+            # Transformasi posisi dan ukuran
+            mean[:4] = J @ mean[:4]
+            mean[:2] += t
+
+            # Transformasi kecepatan
+            mean[4:] = J @ mean[4:]
+
+            # Transformasi covariance
+            covariance = J8x8 @ covariance @ J8x8.T
+
+            track.mean = mean
+            track.covariance = covariance
 
     def activate(self, kalman_filter, frame_id):
         """Start a new tracklet"""
