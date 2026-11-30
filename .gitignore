@@ -13,3 +13,6 @@ fast_reid/datasets/MOT17-ReID
 /outputs
 /videos
 *best.pt
+/dataset-mango
+/train
+/valid
