@@ -221,6 +221,13 @@ def embedding_distance(tracks, detections, metric='cosine'):
             if np.asarray(track_feat).size != np.asarray(det_feat).size:
                 cost_matrix[i, j] = 1.0
                 continue
+            
+            if (
+                np.linalg.norm(track_feat) < 1e-12
+                or np.linalg.norm(det_feat) < 1e-12
+            ):
+                cost_matrix[i, j] = 1.0
+                continue
 
             distance = cdist(
                 np.asarray(track_feat).reshape(1, -1),
@@ -232,6 +239,38 @@ def embedding_distance(tracks, detections, metric='cosine'):
 
     return cost_matrix
 
+# def vlad_distance(tracks, detections):
+#     """
+#     Calculate appearance distance using SURF-VLAD features.
+#     """
+#     return embedding_distance(
+#         tracks,
+#         detections,
+#         metric='cosine'
+#     )
+
+def vlad_distance(tracks, detections):
+    """
+    Calculate appearance distance using SURF-VLAD features.
+    """
+    distances = embedding_distance(
+        tracks,
+        detections,
+        metric='cosine'
+    )
+
+    if distances.size > 0:
+        valid = distances[np.isfinite(distances)]
+
+        if valid.size > 0:
+            print(
+                f"[VLAD Distance] "
+                f"Min: {valid.min():.4f} | "
+                f"Mean: {valid.mean():.4f} | "
+                f"Max: {valid.max():.4f}"
+            )
+
+    return distances
 
 def gate_cost_matrix(kf, cost_matrix, tracks, detections, only_position=False):
     if cost_matrix.size == 0:

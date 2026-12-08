@@ -1,9 +1,9 @@
 import numpy as np
 
-
 class SpatialValidator:
-    def __init__(self, threshold=25.0):
+    def __init__(self, threshold=25.0, neighbor_radius=150.0):
         self.threshold = threshold
+        self.neighbor_radius = neighbor_radius
 
     @staticmethod
     def get_center(bbox):
@@ -14,23 +14,7 @@ class SpatialValidator:
             (y1 + y2) / 2.0
         ], dtype=np.float32)
 
-    @staticmethod
-    def get_distance(center_a, center_b):
-        return np.linalg.norm(center_a - center_b)
-
     def validate(self, previous_boxes, current_boxes, matches):
-        """
-        Memvalidasi kandidat matching berdasarkan
-        konsistensi jarak tetangga spasial.
-
-        previous_boxes : bounding box track sebelum matching
-        current_boxes  : bounding box detection
-        matches        : pasangan indeks (track_idx, detection_idx)
-
-        Return:
-            accepted_matches
-            rejected_matches
-        """
 
         if len(matches) == 0:
             return [], []
@@ -43,7 +27,6 @@ class SpatialValidator:
             self.get_center(box) for box in current_boxes
         ])
 
-        # Mapping track -> detection
         match_map = {
             track_idx: det_idx
             for track_idx, det_idx in matches
@@ -52,9 +35,12 @@ class SpatialValidator:
         accepted = []
         rejected = []
 
+        isolated = 0
+        fallback = 0
+        spatial_checked = 0
+
         for track_idx, det_idx in matches:
 
-            # Cari tetangga spasial terdekat pada frame sebelumnya.
             distances = np.linalg.norm(
                 previous_centers - previous_centers[track_idx],
                 axis=1
@@ -63,33 +49,53 @@ class SpatialValidator:
             distances[track_idx] = np.inf
 
             neighbor_idx = np.argmin(distances)
+            neighbor_distance = distances[neighbor_idx]
 
-            # Tetangga harus memiliki pasangan matching.
+            # Objek terisolasi: cukup menggunakan VLAD.
+            if neighbor_distance > self.neighbor_radius:
+                accepted.append((track_idx, det_idx))
+                isolated += 1
+                continue
+
+            # Tetangga belum berhasil di-match:
+            # gunakan hasil VLAD sebagai fallback.
             if neighbor_idx not in match_map:
                 accepted.append((track_idx, det_idx))
+                fallback += 1
                 continue
 
             neighbor_det_idx = match_map[neighbor_idx]
 
-            # Jarak sebelum matching.
-            distance_before = self.get_distance(
-                previous_centers[track_idx],
+            # Vektor posisi relatif sebelum matching.
+            relative_before = (
                 previous_centers[neighbor_idx]
+                - previous_centers[track_idx]
             )
 
-            # Jarak setelah matching.
-            distance_after = self.get_distance(
-                current_centers[det_idx],
+            # Vektor posisi relatif setelah matching.
+            relative_after = (
                 current_centers[neighbor_det_idx]
+                - current_centers[det_idx]
             )
 
-            difference = abs(
-                distance_before - distance_after
+            error = np.linalg.norm(
+                relative_before - relative_after
             )
 
-            if difference <= self.threshold:
+            spatial_checked += 1
+
+            if error <= self.threshold:
                 accepted.append((track_idx, det_idx))
             else:
                 rejected.append((track_idx, det_idx))
+
+        print(
+            f"[SpatialValidator] "
+            f"Accepted: {len(accepted)} | "
+            f"Rejected: {len(rejected)} | "
+            f"Isolated: {isolated} | "
+            f"Fallback: {fallback} | "
+            f"Spatial Checked: {spatial_checked}"
+        )
 
         return accepted, rejected

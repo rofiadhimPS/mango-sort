@@ -3,13 +3,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 from collections import deque
 
+from pathlib import Path
+
+from tracker.mr_sort.surf_extractor import SURFExtractor
+from tracker.mr_sort.vlad_encoder import VLADEEncoder
+from tracker.mr_sort.spatial_validator import SpatialValidator
+
 from tracker.mr_sort import matching
 from tracker.gmc import GMC
 from tracker.basetrack import BaseTrack, TrackState
 from tracker.kalman_filter import KalmanFilter
-
-from fast_reid.fast_reid_interfece import FastReIDInterface
-
 
 class STrack(BaseTrack):
     shared_kalman = KalmanFilter()
@@ -252,14 +255,23 @@ class BoTSORT(object):
         self.max_time_lost = self.buffer_size
         self.kalman_filter = KalmanFilter()
 
-        # ReID module
+        # Association thresholds
         self.proximity_thresh = args.proximity_thresh
         self.appearance_thresh = args.appearance_thresh
 
-        if args.with_reid:
-            self.encoder = FastReIDInterface(args.fast_reid_config, args.fast_reid_weights, args.device)
-
         self.gmc = GMC(method=args.cmc_method, verbose=[args.name, args.ablation])
+
+        # MR-SORT components
+        codebook_path = (
+            Path(__file__).resolve().parents[2]
+            / "models"
+            / "vlad"
+            / "surf_vlad_k64.npz"
+        )
+
+        self.surf_extractor = SURFExtractor()
+        self.vlad_encoder = VLADEEncoder(codebook_path)
+        self.spatial_validator = SpatialValidator(threshold=25.0)
 
     def update(self, output_results, img):
         self.frame_id += 1
@@ -298,18 +310,37 @@ class BoTSORT(object):
             scores_keep = []
             classes_keep = []
 
-        '''Extract embeddings '''
-        if self.args.with_reid:
-            features_keep = self.encoder.inference(img, dets)
+        '''Extract SURF descriptors and encode to VLAD'''
+        features_keep = []
+
+        for bbox in dets:
+            descriptors = self.surf_extractor.extract(img, bbox)
+            vlad_vector = self.vlad_encoder.encode(descriptors)
+
+            if np.linalg.norm(vlad_vector) > 1e-12:
+                features_keep.append(vlad_vector)
+            else:
+                features_keep.append(None)
 
         if len(dets) > 0:
-            '''Detections'''
-            if self.args.with_reid:
-                detections = [STrack(STrack.tlbr_to_tlwh(tlbr), s, f) for
-                              (tlbr, s, f) in zip(dets, scores_keep, features_keep)]
-            else:
-                detections = [STrack(STrack.tlbr_to_tlwh(tlbr), s) for
-                              (tlbr, s) in zip(dets, scores_keep)]
+            detections = [
+                STrack(STrack.tlbr_to_tlwh(tlbr), s, f)
+                for tlbr, s, f in zip(dets, scores_keep, features_keep)
+            ]
+
+            valid_features = sum(
+                det.curr_feat is not None
+                for det in detections
+            )
+
+            print(
+                f"[MR-SORT FEATURE] "
+                f"Frame: {self.frame_id} | "
+                f"Detections: {len(detections)} | "
+                f"Valid VLAD: {valid_features} | "
+                f"Missing VLAD: {len(detections) - valid_features}",
+                flush=True
+            )
         else:
             detections = []
 
@@ -334,31 +365,69 @@ class BoTSORT(object):
         STrack.multi_gmc(unconfirmed, warp)
 
         # Associate with high score detection boxes
+        # =====================================
+        # First Association: IoU -> VLAD -> Spatial Validation
+        # =====================================
+
         ious_dists = matching.iou_distance(strack_pool, detections)
-        ious_dists_mask = (ious_dists > self.proximity_thresh)
 
         if not self.args.mot20:
             ious_dists = matching.fuse_score(ious_dists, detections)
 
-        if self.args.with_reid:
-            emb_dists = matching.embedding_distance(strack_pool, detections) / 2.0
-            raw_emb_dists = emb_dists.copy()
-            emb_dists[emb_dists > self.appearance_thresh] = 1.0
-            emb_dists[ious_dists_mask] = 1.0
-            dists = np.minimum(ious_dists, emb_dists)
+        # Step 1: IoU-based Hungarian matching
+        matches, u_track, u_detection = matching.linear_assignment(
+            ious_dists,
+            thresh=self.args.match_thresh
+        )
 
-            # Popular ReID method (JDE / FairMOT)
-            # raw_emb_dists = matching.embedding_distance(strack_pool, detections)
-            # dists = matching.fuse_motion(self.kalman_filter, raw_emb_dists, strack_pool, detections)
-            # emb_dists = dists
+        # Step 2: VLAD appearance validation
+        vlad_dists = matching.vlad_distance(strack_pool, detections)
 
-            # IoU making ReID
-            # dists = matching.embedding_distance(strack_pool, detections)
-            # dists[ious_dists_mask] = 1.0
-        else:
-            dists = ious_dists
+        accepted_vlad = []
+        rejected_vlad = []
 
-        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.args.match_thresh)
+        for itracked, idet in matches:
+            distance = vlad_dists[itracked, idet]
+
+            if not np.isfinite(distance):
+                rejected_vlad.append((itracked, idet))
+                continue
+
+            if distance <= self.appearance_thresh * 2.0:
+                accepted_vlad.append((itracked, idet))
+            else:
+                rejected_vlad.append((itracked, idet))
+
+        # Step 3: Spatial validation
+        accepted_matches, rejected_spatial = self.spatial_validator.validate(
+            [track.tlbr for track in strack_pool],
+            [det.tlbr for det in detections],
+            accepted_vlad
+        )
+
+        # Combine rejected matches
+        rejected_matches = rejected_vlad + rejected_spatial
+
+        if rejected_matches:
+            u_track = np.concatenate((
+                u_track,
+                np.array([i for i, _ in rejected_matches], dtype=int)
+            ))
+
+            u_detection = np.concatenate((
+                u_detection,
+                np.array([j for _, j in rejected_matches], dtype=int)
+            ))
+
+        matches = accepted_matches
+
+        print(
+            f"[MR-SORT First Association] "
+            f"IoU: {len(matches) + len(rejected_matches)} | "
+            f"VLAD Rejected: {len(rejected_vlad)} | "
+            f"Spatial Rejected: {len(rejected_spatial)} | "
+            f"Accepted: {len(matches)}"
+        )
 
         for itracked, idet in matches:
             track = strack_pool[itracked]
@@ -386,14 +455,100 @@ class BoTSORT(object):
         # association the untrack to the low score detections
         if len(dets_second) > 0:
             '''Detections'''
-            detections_second = [STrack(STrack.tlbr_to_tlwh(tlbr), s) for
-                                 (tlbr, s) in zip(dets_second, scores_second)]
+            # Extract SURF descriptors and encode low-score detections to VLAD
+            features_second = []
+
+            for bbox in dets_second:
+                descriptors = self.surf_extractor.extract(img, bbox)
+                vlad_vector = self.vlad_encoder.encode(descriptors)
+
+                if np.linalg.norm(vlad_vector) > 1e-12:
+                    features_second.append(vlad_vector)
+                else:
+                    features_second.append(None)
+
+            detections_second = [
+                STrack(STrack.tlbr_to_tlwh(tlbr), score, feature)
+                for tlbr, score, feature in zip(
+                    dets_second,
+                    scores_second,
+                    features_second
+                )
+            ]
         else:
             detections_second = []
 
         r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
-        dists = matching.iou_distance(r_tracked_stracks, detections_second)
-        matches, u_track, u_detection_second = matching.linear_assignment(dists, thresh=0.5)
+        # dists = matching.iou_distance(r_tracked_stracks, detections_second)
+        # matches, u_track, u_detection_second = matching.linear_assignment(dists, thresh=0.5)
+        # IoU distance
+        # =====================================
+        # Second Association: IoU -> VLAD -> Spatial Validation
+        # =====================================
+
+        # Step 1: IoU-based Hungarian matching
+        ious_dists = matching.iou_distance(
+            r_tracked_stracks,
+            detections_second
+        )
+
+        matches, u_track, u_detection_second = matching.linear_assignment(
+            ious_dists,
+            thresh=0.5
+        )
+
+        # Step 2: VLAD appearance validation
+        vlad_dists = matching.vlad_distance(
+            r_tracked_stracks,
+            detections_second
+        )
+
+        accepted_vlad = []
+        rejected_vlad = []
+
+        for itracked, idet in matches:
+            distance = vlad_dists[itracked, idet]
+
+            if not np.isfinite(distance):
+                rejected_vlad.append((itracked, idet))
+                continue
+
+            if distance <= self.appearance_thresh * 2.0:
+                accepted_vlad.append((itracked, idet))
+            else:
+                rejected_vlad.append((itracked, idet))
+
+        # Step 3: Spatial validation
+        accepted_matches, rejected_spatial = self.spatial_validator.validate(
+            [track.tlbr for track in r_tracked_stracks],
+            [det.tlbr for det in detections_second],
+            accepted_vlad
+        )
+
+        # Combine rejected matches
+        rejected_matches = rejected_vlad + rejected_spatial
+
+        if rejected_matches:
+            u_track = np.concatenate((
+                u_track,
+                np.array([i for i, _ in rejected_matches], dtype=int)
+            ))
+
+            u_detection_second = np.concatenate((
+                u_detection_second,
+                np.array([j for _, j in rejected_matches], dtype=int)
+            ))
+
+        matches = accepted_matches
+
+        print(
+            f"[MR-SORT Second Association] "
+            f"IoU: {len(matches) + len(rejected_matches)} | "
+            f"VLAD Rejected: {len(rejected_vlad)} | "
+            f"Spatial Rejected: {len(rejected_spatial)} | "
+            f"Accepted: {len(matches)}"
+        )
+        
         for itracked, idet in matches:
             track = r_tracked_stracks[itracked]
             det = detections_second[idet]
@@ -417,14 +572,14 @@ class BoTSORT(object):
         if not self.args.mot20:
             ious_dists = matching.fuse_score(ious_dists, detections)
 
-        if self.args.with_reid:
-            emb_dists = matching.embedding_distance(unconfirmed, detections) / 2.0
-            raw_emb_dists = emb_dists.copy()
-            emb_dists[emb_dists > self.appearance_thresh] = 1.0
-            emb_dists[ious_dists_mask] = 1.0
-            dists = np.minimum(ious_dists, emb_dists)
-        else:
-            dists = ious_dists
+        # VLAD appearance distance
+        vlad_dists = matching.vlad_distance(unconfirmed, detections)
+
+        vlad_dists = vlad_dists / 2.0
+        vlad_dists[vlad_dists > self.appearance_thresh] = 1.0
+        vlad_dists[ious_dists_mask] = 1.0
+
+        dists = np.minimum(ious_dists, vlad_dists)
 
         matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=0.7)
         for itracked, idet in matches:

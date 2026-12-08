@@ -24,7 +24,6 @@ IMAGE_EXT = [".jpg", ".jpeg", ".webp", ".bmp", ".png"]
 trackerTimer = Timer()
 timer = Timer()
 
-
 def make_parser():
     parser = argparse.ArgumentParser("BoT-SORT Tracks For Evaluation!")
 
