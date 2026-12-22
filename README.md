@@ -22,6 +22,7 @@
 ## Coming Soon
 - [ ] Trained YOLOv7 models for MOTChallenge.
 - [x] YOLOv7 detector.
+- [x] YOLOv11,Yolov26 detector.
 - [x] Multi-class support.
 - [x] Create OpenCV VideoStab GMC python binding or <u>write Python version<u>.
 - [ ] Deployment code.
