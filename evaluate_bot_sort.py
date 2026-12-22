@@ -13,7 +13,7 @@ if not hasattr(np, "asfarray"):
 # CONFIGURATION
 # =================================
 
-GT_FILE = "videos/gt-02.txt"
+GT_FILE = "videos/gt-03.txt"
 PRED_FILE = "outputs/bot_sort_mot/bot_sort_results.txt"
 
 IOU_THRESHOLD = 0.5
@@ -125,6 +125,15 @@ summary = mh.compute(
     name="BoT-SORT"
 )
 
+# =================================
+# COUNT UNIQUE IDs
+# =================================
+
+unique_ids = len({
+    obj["id"]
+    for objects in pred_data.values()
+    for obj in objects
+})
 
 # =================================
 # DISPLAY RESULTS
@@ -139,6 +148,8 @@ print(
         namemap=mm.io.motchallenge_metric_names
     )
 )
+
+print(f"\nUnique IDs : {unique_ids}")
 
 # =================================
 # SAVE RESULTS

@@ -1,4 +1,6 @@
 import cv2
+import numpy as np
+
 from pathlib import Path
 from types import SimpleNamespace
 from ultralytics import YOLO
@@ -6,106 +8,245 @@ from ultralytics import YOLO
 from tracker.bot_sort import BoTSORT
 
 
-FRAME_DIR = Path("outputs/mot3_vlad/frames")
-MODEL_PATH = "models/best.pt"
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+VIDEO_PATH = "videos/vid08(mot-3).mp4"
 
 OUTPUT_DIR = Path("outputs/bot_sort_mot3")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-OUTPUT_FILE = OUTPUT_DIR / "bot_sort_results.txt"
+CONF_THRESHOLD = 0.1
+FRAME_INTERVAL = 3
 
 
-args = SimpleNamespace(
-    track_high_thresh=0.6,
-    track_low_thresh=0.1,
-    new_track_thresh=0.7,
-    track_buffer=30,
-    proximity_thresh=0.5,
-    appearance_thresh=0.25,
-    cmc_method="sparseOptFlow",
-    name="BoT-SORT-MOT3",
-    ablation=False,
-    mot20=False,
-    match_thresh=0.8,
-    with_reid=False,
-)
+# ==========================================
+# MODEL CONFIGURATION
+# ==========================================
+
+MODELS = {
+    "yolov8": "models/yolo8.pt",
+    "yolov11": "models/yolo11.pt",
+    "yolov26": "models/yolo26.pt",
+}
 
 
-IMAGE_FILES = sorted(FRAME_DIR.glob("frame_*.jpg"))
+# ==========================================
+# BOT-SORT CONFIGURATION
+# ==========================================
 
-if not IMAGE_FILES:
-    raise RuntimeError("Frame MOT-03 tidak ditemukan!")
+def create_tracker(frame_rate):
+
+    args = SimpleNamespace(
+        track_high_thresh=0.6,
+        track_low_thresh=0.1,
+        new_track_thresh=0.7,
+        track_buffer=30,
+        proximity_thresh=0.5,
+        appearance_thresh=0.25,
+        cmc_method="sparseOptFlow",
+        name="BoT-SORT",
+        ablation=False,
+        mot20=False,
+        match_thresh=0.8,
+        with_reid=False,
+    )
+
+    return BoTSORT(
+        args,
+        frame_rate=frame_rate
+    )
 
 
-model = YOLO(MODEL_PATH)
+# ==========================================
+# PROCESS EACH MODEL
+# ==========================================
 
-# Frame MOT-03 diambil setiap 3 frame.
-original_fps = 27.83
-sampled_fps = original_fps / 3
+for model_name, model_path in MODELS.items():
 
-tracker = BoTSORT(args, frame_rate=sampled_fps)
+    print(f"\n========== {model_name.upper()} + BOT-SORT ==========")
 
-frame_id = 0
-total_records = 0
+    # --------------------------------------
+    # Check model
+    # --------------------------------------
 
-
-with open(OUTPUT_FILE, "w") as file:
-
-    for image_path in IMAGE_FILES:
-
-        frame = cv2.imread(str(image_path))
-
-        if frame is None:
-            print(f"Gagal membaca: {image_path}")
-            continue
-
-        frame_id += 1
-
-        results = model(
-            frame,
-            conf=0.1,
-            verbose=False
+    if not Path(model_path).exists():
+        raise FileNotFoundError(
+            f"Model not found: {model_path}"
         )
 
-        boxes = results[0].boxes.data.cpu().numpy()
+    # --------------------------------------
+    # Output directory
+    # --------------------------------------
 
-        if len(boxes) > 0:
-            detections = boxes[:, :5]
-        else:
-            detections = []
+    model_output_dir = OUTPUT_DIR / model_name
+    model_output_dir.mkdir(parents=True, exist_ok=True)
 
-        online_targets = tracker.update(
-            detections,
-            frame
+    output_file = model_output_dir / "bot_sort_results.txt"
+
+    # --------------------------------------
+    # Load YOLO
+    # --------------------------------------
+
+    model = YOLO(model_path)
+
+    # --------------------------------------
+    # Open video
+    # --------------------------------------
+
+    cap = cv2.VideoCapture(VIDEO_PATH)
+
+    if not cap.isOpened():
+        raise RuntimeError(
+            f"Cannot open video: {VIDEO_PATH}"
         )
 
-        for track in online_targets:
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(
+        cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    )
 
-            x1, y1, x2, y2 = track.tlbr
+    effective_fps = fps / FRAME_INTERVAL
 
-            track_id = track.track_id
-            score = track.score
+    expected_frames = (
+        (total_frames - 1) // FRAME_INTERVAL
+    ) + 1
 
-            width = x2 - x1
-            height = y2 - y1
+    # --------------------------------------
+    # Initialize tracker
+    # --------------------------------------
 
-            file.write(
-                f"{frame_id},{track_id},"
-                f"{x1:.2f},{y1:.2f},"
-                f"{width:.2f},{height:.2f},"
-                f"{score:.6f},-1,-1\n"
+    tracker = create_tracker(effective_fps)
+
+    # --------------------------------------
+    # Tracking counters
+    # --------------------------------------
+
+    original_frame_id = 0
+    evaluation_frame_id = 0
+    total_records = 0
+
+    # ======================================
+    # TRACKING LOOP
+    # ======================================
+
+    with open(output_file, "w") as file:
+
+        while True:
+
+            ret, frame = cap.read()
+
+            if not ret:
+                break
+
+            current_original_frame = original_frame_id
+            original_frame_id += 1
+
+            # ----------------------------------
+            # Frame sampling
+            # ----------------------------------
+
+            if current_original_frame % FRAME_INTERVAL != 0:
+                continue
+
+            evaluation_frame_id += 1
+
+            # ----------------------------------
+            # YOLO detection
+            # ----------------------------------
+
+            results = model(
+                frame,
+                conf=CONF_THRESHOLD,
+                verbose=False
             )
 
-            total_records += 1
+            boxes = results[0].boxes.data.cpu().numpy()
 
-        if frame_id % 10 == 0:
-            print(
-                f"Frame: {frame_id}/{len(IMAGE_FILES)} | "
-                f"Records: {total_records}"
+            if len(boxes) > 0:
+                detections = boxes[:, :5]
+            else:
+                detections = np.empty((0, 5))
+
+            # ----------------------------------
+            # BoT-SORT tracking
+            # ----------------------------------
+
+            online_targets = tracker.update(
+                detections,
+                frame
             )
 
+            # ----------------------------------
+            # Save MOT results
+            # ----------------------------------
 
-print("\n========== BoT-SORT MOT3 COMPLETE ==========")
-print(f"Frames processed : {frame_id}")
-print(f"Total records    : {total_records}")
-print(f"Output           : {OUTPUT_FILE}")
+            for track in online_targets:
+
+                x1, y1, x2, y2 = track.tlbr
+
+                track_id = track.track_id
+                score = track.score
+
+                width = x2 - x1
+                height = y2 - y1
+
+                file.write(
+                    f"{evaluation_frame_id},"
+                    f"{track_id},"
+                    f"{x1:.2f},"
+                    f"{y1:.2f},"
+                    f"{width:.2f},"
+                    f"{height:.2f},"
+                    f"{score:.6f},-1,-1\n"
+                )
+
+                total_records += 1
+
+            # ----------------------------------
+            # Progress
+            # ----------------------------------
+
+            if evaluation_frame_id % 50 == 0:
+
+                print(
+                    f"Original Frame: "
+                    f"{current_original_frame + 1}/{total_frames} | "
+                    f"Evaluation Frame: "
+                    f"{evaluation_frame_id}/{expected_frames} | "
+                    f"Records: {total_records}"
+                )
+
+    # ======================================
+    # RELEASE RESOURCES
+    # ======================================
+
+    cap.release()
+
+    # ======================================
+    # VALIDATION
+    # ======================================
+
+    print(f"\n========== {model_name.upper()} SUMMARY ==========")
+
+    print(f"Original FPS     : {fps}")
+    print(f"Effective FPS    : {effective_fps}")
+    print(f"Frame Interval   : {FRAME_INTERVAL}")
+
+    print(f"Original Frames  : {total_frames}")
+    print(f"Expected Frames  : {expected_frames}")
+    print(f"Processed Frames : {evaluation_frame_id}")
+
+    print(f"Total Records    : {total_records}")
+    print(f"Output           : {output_file}")
+
+    if evaluation_frame_id == expected_frames:
+        print("Frame Validation : PASSED")
+    else:
+        print("Frame Validation : FAILED")
+
+    print(f"\n========== {model_name.upper()} COMPLETE ==========")
+
+
+print("\n========== ALL BOT-SORT MODELS COMPLETE ==========")

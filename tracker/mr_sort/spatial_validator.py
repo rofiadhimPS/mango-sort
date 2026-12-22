@@ -1,9 +1,11 @@
 import numpy as np
 
+
 class SpatialValidator:
-    def __init__(self, threshold=25.0, neighbor_radius=150.0):
+    """Validates the spatial consistency of VLAD candidates."""
+
+    def __init__(self, threshold=5.0):
         self.threshold = threshold
-        self.neighbor_radius = neighbor_radius
 
     @staticmethod
     def get_center(bbox):
@@ -14,10 +16,16 @@ class SpatialValidator:
             (y1 + y2) / 2.0
         ], dtype=np.float32)
 
-    def validate(self, previous_boxes, current_boxes, matches):
+    def validate_vlad_candidates(
+        self,
+        previous_boxes,
+        current_boxes,
+        candidate_pairs,
+        vlad_distances
+    ):
 
-        if len(matches) == 0:
-            return [], []
+        if len(candidate_pairs) < 2:
+            return [], list(candidate_pairs)
 
         previous_centers = np.array([
             self.get_center(box) for box in previous_boxes
@@ -27,75 +35,79 @@ class SpatialValidator:
             self.get_center(box) for box in current_boxes
         ])
 
-        match_map = {
-            track_idx: det_idx
-            for track_idx, det_idx in matches
-        }
-
         accepted = []
         rejected = []
 
-        isolated = 0
-        fallback = 0
-        spatial_checked = 0
+        # Pastikan kandidat valid dan tidak duplikat.
+        valid_pairs = []
 
-        for track_idx, det_idx in matches:
+        for track_idx, det_idx in candidate_pairs:
 
-            distances = np.linalg.norm(
-                previous_centers - previous_centers[track_idx],
-                axis=1
-            )
-
-            distances[track_idx] = np.inf
-
-            neighbor_idx = np.argmin(distances)
-            neighbor_distance = distances[neighbor_idx]
-
-            # Objek terisolasi: cukup menggunakan VLAD.
-            if neighbor_distance > self.neighbor_radius:
-                accepted.append((track_idx, det_idx))
-                isolated += 1
+            if track_idx >= len(previous_centers):
                 continue
 
-            # Tetangga belum berhasil di-match:
-            # gunakan hasil VLAD sebagai fallback.
-            if neighbor_idx not in match_map:
-                accepted.append((track_idx, det_idx))
-                fallback += 1
+            if det_idx >= len(current_centers):
                 continue
 
-            neighbor_det_idx = match_map[neighbor_idx]
+            distance = vlad_distances[track_idx, det_idx]
 
-            # Vektor posisi relatif sebelum matching.
-            relative_before = (
-                previous_centers[neighbor_idx]
-                - previous_centers[track_idx]
-            )
+            if not np.isfinite(distance):
+                continue
 
-            # Vektor posisi relatif setelah matching.
-            relative_after = (
-                current_centers[neighbor_det_idx]
-                - current_centers[det_idx]
-            )
+            valid_pairs.append((track_idx, det_idx))
 
-            error = np.linalg.norm(
-                relative_before - relative_after
-            )
+        # Periksa konsistensi spasial setiap kandidat.
+        for track_idx, det_idx in valid_pairs:
 
-            spatial_checked += 1
+            is_supported = False
 
-            if error <= self.threshold:
+            for neighbor_track_idx, neighbor_det_idx in valid_pairs:
+
+                # Tidak boleh membandingkan objek dengan dirinya sendiri.
+                if neighbor_track_idx == track_idx:
+                    continue
+
+                if neighbor_det_idx == det_idx:
+                    continue
+
+                # Posisi relatif pada frame sebelumnya.
+                relative_before = (
+                    previous_centers[neighbor_track_idx]
+                    - previous_centers[track_idx]
+                )
+
+                # Posisi relatif pada frame sekarang.
+                relative_after = (
+                    current_centers[neighbor_det_idx]
+                    - current_centers[det_idx]
+                )
+
+                # Perbedaan perpindahan relatif.
+                error = np.linalg.norm(
+                    relative_before - relative_after
+                )
+
+                print(
+                    f"[Spatial Error] Track {track_idx} | "
+                    f"Neighbor {neighbor_track_idx} | "
+                    f"Error: {error:.2f} px | "
+                    f"Threshold: {self.threshold:.2f} px"
+                )
+
+                if error <= self.threshold:
+                    is_supported = True
+                    break
+
+            if is_supported:
                 accepted.append((track_idx, det_idx))
             else:
                 rejected.append((track_idx, det_idx))
 
         print(
-            f"[SpatialValidator] "
+            f"[Spatial Validation] "
+            f"Candidates: {len(valid_pairs)} | "
             f"Accepted: {len(accepted)} | "
-            f"Rejected: {len(rejected)} | "
-            f"Isolated: {isolated} | "
-            f"Fallback: {fallback} | "
-            f"Spatial Checked: {spatial_checked}"
+            f"Rejected: {len(rejected)}"
         )
 
         return accepted, rejected

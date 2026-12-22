@@ -14,8 +14,8 @@ if not hasattr(np, "asfarray"):
 # =================================
 
 GT_FILE = "videos/gt-03.txt"
-PRED_FILE = "outputs/mr_sort_mot3/mr_sort_results.txt"
-
+PRED_FILE = "outputs/mr_sort_mot3/mr_sort_results_mot3_new.txt"
+# PRED_FILE = "outputs/mr_sort_mot3/mr_sort_results.txt"
 IOU_THRESHOLD = 0.5
 
 
@@ -144,7 +144,7 @@ print(
 # SAVE RESULTS
 # =================================
 
-output_path = "outputs/mr_sort_mot3/mr_sort_evaluation.txt"
+output_path = "outputs/mr_sort_mot3/mr_sort_evaluation_new.txt"
 
 with open(output_path, "w") as file:
 

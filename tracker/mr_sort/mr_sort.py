@@ -271,7 +271,7 @@ class BoTSORT(object):
 
         self.surf_extractor = SURFExtractor()
         self.vlad_encoder = VLADEEncoder(codebook_path)
-        self.spatial_validator = SpatialValidator(threshold=25.0)
+        self.spatial_validator = SpatialValidator(threshold=5.0)
 
     def update(self, output_results, img):
         self.frame_id += 1
@@ -356,87 +356,147 @@ class BoTSORT(object):
         ''' Step 2: First association, with high score detection boxes'''
         strack_pool = joint_stracks(tracked_stracks, self.lost_stracks)
 
-        # Predict the current location with KF
+        # Simpan posisi track dari frame sebelumnya
+        # Harus dilakukan SEBELUM Kalman dan GMC memperbarui posisi.
+        previous_track_boxes = [
+            track.tlbr.copy() for track in strack_pool
+        ]
+
+        previous_boxes_by_id = {
+            track.track_id: box
+            for track, box in zip(strack_pool, previous_track_boxes)
+        }
+
+        # Prediksi posisi untuk frame sekarang
         STrack.multi_predict(strack_pool)
 
-        # Fix camera motion
         warp = self.gmc.apply(img, dets)
         STrack.multi_gmc(strack_pool, warp)
         STrack.multi_gmc(unconfirmed, warp)
 
         # Associate with high score detection boxes
         # =====================================
-        # First Association: IoU -> VLAD -> Spatial Validation
+        # First Association:
+        # VLAD Candidates -> Spatial Validation
+        # -> IoU + VLAD Fusion -> Hungarian
         # =====================================
 
-        ious_dists = matching.iou_distance(strack_pool, detections)
+        # Step 1: Calculate IoU distance
+        ious_dists = matching.iou_distance(
+            strack_pool,
+            detections
+        )
 
+        # Proximity mask berdasarkan IoU distance asli
         if not self.args.mot20:
-            ious_dists = matching.fuse_score(ious_dists, detections)
+            ious_dists_mask = (
+                ious_dists > self.proximity_thresh
+            )
+        else:
+            ious_dists_mask = np.zeros_like(
+                ious_dists,
+                dtype=bool
+            )
 
-        # Step 1: IoU-based Hungarian matching
-        matches, u_track, u_detection = matching.linear_assignment(
+        # Fuse detection confidence into IoU cost
+        if not self.args.mot20:
+            ious_dists = matching.fuse_score(
+                ious_dists,
+                detections
+            )
+
+        # Step 2: Generate VLAD candidates
+        candidate_pairs, vlad_raw_dists = matching.vlad_candidates(
+            strack_pool,
+            detections,
+            self.appearance_thresh
+        )
+
+        # Normalize VLAD distance
+        vlad_dists = vlad_raw_dists / 2.0
+
+        # Step 3: Apply proximity constraint to VLAD candidates
+        candidate_pairs = [
+            (track_idx, det_idx)
+            for track_idx, det_idx in candidate_pairs
+            if not ious_dists_mask[track_idx, det_idx]
+        ]
+
+        print(
+            f"[MR-SORT VLAD] "
+            f"Candidates after Proximity: {len(candidate_pairs)}"
+        )
+
+        # Step 4: Spatial Validation terhadap kandidat VLAD
+        accepted_vlad, rejected_vlad = (
+            self.spatial_validator.validate_vlad_candidates(
+                previous_track_boxes,
+                [det.tlbr for det in detections],
+                candidate_pairs,
+                vlad_raw_dists
+            )
+        )
+
+        # Step 5: Build validated VLAD cost matrix
+        # Semua pasangan awalnya tidak memberikan kontribusi VLAD.
+        validated_vlad_dists = np.ones_like(
+            vlad_dists,
+            dtype=np.float64
+        )
+
+        # Hanya kandidat yang lolos Spatial Validation
+        # yang boleh memberikan kontribusi appearance.
+        for track_idx, det_idx in accepted_vlad:
+
+            distance = vlad_dists[track_idx, det_idx]
+
+            if np.isfinite(distance):
+                validated_vlad_dists[track_idx, det_idx] = distance
+
+        # Step 6: IoU + validated VLAD fusion
+        dists = np.minimum(
             ious_dists,
+            validated_vlad_dists
+        )
+
+        # Step 7: Hungarian matching
+        matches, u_track, u_detection = matching.linear_assignment(
+            dists,
             thresh=self.args.match_thresh
         )
 
-        # Step 2: VLAD appearance validation
-        vlad_dists = matching.vlad_distance(strack_pool, detections)
-
-        accepted_vlad = []
-        rejected_vlad = []
-
-        for itracked, idet in matches:
-            distance = vlad_dists[itracked, idet]
-
-            if not np.isfinite(distance):
-                rejected_vlad.append((itracked, idet))
-                continue
-
-            if distance <= self.appearance_thresh * 2.0:
-                accepted_vlad.append((itracked, idet))
-            else:
-                rejected_vlad.append((itracked, idet))
-
-        # Step 3: Spatial validation
-        accepted_matches, rejected_spatial = self.spatial_validator.validate(
-            [track.tlbr for track in strack_pool],
-            [det.tlbr for det in detections],
-            accepted_vlad
-        )
-
-        # Combine rejected matches
-        rejected_matches = rejected_vlad + rejected_spatial
-
-        if rejected_matches:
-            u_track = np.concatenate((
-                u_track,
-                np.array([i for i, _ in rejected_matches], dtype=int)
-            ))
-
-            u_detection = np.concatenate((
-                u_detection,
-                np.array([j for _, j in rejected_matches], dtype=int)
-            ))
-
-        matches = accepted_matches
-
         print(
             f"[MR-SORT First Association] "
-            f"IoU: {len(matches) + len(rejected_matches)} | "
+            f"VLAD Accepted: {len(accepted_vlad)} | "
             f"VLAD Rejected: {len(rejected_vlad)} | "
-            f"Spatial Rejected: {len(rejected_spatial)} | "
-            f"Accepted: {len(matches)}"
+            f"Hungarian Matches: {len(matches)} | "
+            f"Unmatched Tracks: {len(u_track)} | "
+            f"Unmatched Detections: {len(u_detection)}"
         )
 
+        # Step 8: Update accepted Hungarian assignments
         for itracked, idet in matches:
+
             track = strack_pool[itracked]
             det = detections[idet]
+
             if track.state == TrackState.Tracked:
-                track.update(detections[idet], self.frame_id)
+
+                track.update(
+                    det,
+                    self.frame_id
+                )
+
                 activated_starcks.append(track)
+
             else:
-                track.re_activate(det, self.frame_id, new_id=False)
+
+                track.re_activate(
+                    det,
+                    self.frame_id,
+                    new_id=False
+                )
+
                 refind_stracks.append(track)
 
         ''' Step 3: Second association, with low score detection boxes'''
@@ -479,9 +539,7 @@ class BoTSORT(object):
             detections_second = []
 
         r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
-        # dists = matching.iou_distance(r_tracked_stracks, detections_second)
-        # matches, u_track, u_detection_second = matching.linear_assignment(dists, thresh=0.5)
-        # IoU distance
+
         # =====================================
         # Second Association: IoU -> VLAD -> Spatial Validation
         # =====================================
@@ -518,11 +576,19 @@ class BoTSORT(object):
             else:
                 rejected_vlad.append((itracked, idet))
 
+        print(
+            f"[Spatial Debug] "
+            f"Previous Tracks: {len(previous_boxes_by_id)} | "
+            f"Second Association Tracks: {len(r_tracked_stracks)}"
+        )
         # Step 3: Spatial validation
-        accepted_matches, rejected_spatial = self.spatial_validator.validate(
-            [track.tlbr for track in r_tracked_stracks],
-            [det.tlbr for det in detections_second],
-            accepted_vlad
+        accepted_matches, rejected_spatial = (
+            self.spatial_validator.validate_vlad_candidates(
+                [previous_boxes_by_id[track.track_id] for track in r_tracked_stracks],
+                [det.tlbr for det in detections_second],
+                accepted_vlad,
+                vlad_dists
+            )
         )
 
         # Combine rejected matches

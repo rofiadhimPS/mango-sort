@@ -210,44 +210,47 @@ def embedding_distance(tracks, detections, metric='cosine'):
             track_feat = track.smooth_feat
             det_feat = detection.curr_feat
 
+            # Feature unavailable
             if track_feat is None or det_feat is None:
-                cost_matrix[i, j] = 1.0
+                cost_matrix[i, j] = np.inf
                 continue
 
-            if not np.all(np.isfinite(track_feat)) or not np.all(np.isfinite(det_feat)):
-                cost_matrix[i, j] = 1.0
+            track_feat = np.asarray(track_feat)
+            det_feat = np.asarray(det_feat)
+
+            # Invalid feature
+            if (
+                not np.all(np.isfinite(track_feat))
+                or not np.all(np.isfinite(det_feat))
+            ):
+                cost_matrix[i, j] = np.inf
                 continue
-            
-            if np.asarray(track_feat).size != np.asarray(det_feat).size:
-                cost_matrix[i, j] = 1.0
+
+            # Different feature dimensions
+            if track_feat.size != det_feat.size:
+                cost_matrix[i, j] = np.inf
                 continue
-            
+
+            # Zero vector
             if (
                 np.linalg.norm(track_feat) < 1e-12
                 or np.linalg.norm(det_feat) < 1e-12
             ):
-                cost_matrix[i, j] = 1.0
+                cost_matrix[i, j] = np.inf
                 continue
 
             distance = cdist(
-                np.asarray(track_feat).reshape(1, -1),
-                np.asarray(det_feat).reshape(1, -1),
+                track_feat.reshape(1, -1),
+                det_feat.reshape(1, -1),
                 metric=metric
             )[0, 0]
 
-            cost_matrix[i, j] = max(0.0, distance)
+            if not np.isfinite(distance):
+                cost_matrix[i, j] = np.inf
+            else:
+                cost_matrix[i, j] = max(0.0, distance)
 
     return cost_matrix
-
-# def vlad_distance(tracks, detections):
-#     """
-#     Calculate appearance distance using SURF-VLAD features.
-#     """
-#     return embedding_distance(
-#         tracks,
-#         detections,
-#         metric='cosine'
-#     )
 
 def vlad_distance(tracks, detections):
     """
@@ -272,6 +275,91 @@ def vlad_distance(tracks, detections):
 
     return distances
 
+def vlad_candidates(tracks, detections, appearance_thresh):
+    """
+    Generate candidate track-detection pairs using SURF-VLAD distance.
+    This function does not perform Hungarian assignment.
+    """
+
+    distances = vlad_distance(tracks, detections)
+
+    if distances.size == 0:
+        return [], distances
+
+    # Mengikuti konvensi threshold BoT-SORT sebelumnya:
+    # VLAD distance dibagi 2 sebelum dibandingkan
+    # dengan appearance_thresh.
+    max_distance = appearance_thresh * 2.0
+
+    valid_mask = (
+        np.isfinite(distances)
+        & (distances <= max_distance)
+    )
+
+    candidate_indices = np.argwhere(valid_mask)
+
+    candidates = [
+        (int(track_idx), int(det_idx))
+        for track_idx, det_idx in candidate_indices
+    ]
+
+    print(
+        f"[VLAD Candidates] "
+        f"Total: {distances.size} | "
+        f"Candidates: {len(candidates)} | "
+        f"Rejected by Appearance: {distances.size - len(candidates)}"
+    )
+
+    return candidates, distances
+
+def fuse_iou_vlad_validated(iou_cost, vlad_cost, validated_mask):
+    """
+    Combine IoU and SURF-VLAD costs.
+
+    Only pairs accepted by Spatial Validation
+    are allowed to participate in Hungarian Matching.
+    """
+
+    if iou_cost.shape != vlad_cost.shape:
+        raise ValueError(
+            "IoU and VLAD cost matrices must have the same shape"
+        )
+
+    if iou_cost.shape != validated_mask.shape:
+        raise ValueError(
+            "Cost matrices and validation mask must have the same shape"
+        )
+
+    combined_cost = np.full(
+        iou_cost.shape,
+        np.inf,
+        dtype=np.float64
+    )
+
+    valid = (
+        validated_mask
+        & np.isfinite(iou_cost)
+        & np.isfinite(vlad_cost)
+    )
+
+    if not np.any(valid):
+        return combined_cost
+
+    # Convert distance into similarity
+    iou_similarity = 1.0 - iou_cost
+    vlad_similarity = 1.0 - (vlad_cost / 2.0)
+
+    # Combine IoU and VLAD similarity
+    combined_similarity = (
+        vlad_similarity * (1.0 + iou_similarity) / 2.0
+    )
+
+    combined_cost[valid] = (
+        1.0 - combined_similarity[valid]
+    )
+
+    return combined_cost
+    
 def gate_cost_matrix(kf, cost_matrix, tracks, detections, only_position=False):
     if cost_matrix.size == 0:
         return cost_matrix
